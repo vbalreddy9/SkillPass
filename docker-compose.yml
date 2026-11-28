@@ -1,0 +1,156 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-skillpass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skillpass_secret}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init-dbs.sql:/docker-entrypoint-initdb.d/init-dbs.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U skillpass"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: skillpass
+      RABBITMQ_DEFAULT_PASS: skillpass_secret
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mock-providers-service:
+    build:
+      context: .
+      dockerfile: services/mock-providers-service/Dockerfile
+    environment:
+      MOCK_PROVIDERS_PORT: 4005
+    ports:
+      - "4005:4005"
+
+  batch-approval-service:
+    build:
+      context: .
+      dockerfile: services/batch-approval-service/Dockerfile
+    environment:
+      BATCH_SERVICE_PORT: 4001
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-skillpass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skillpass_secret}
+      POSTGRES_DB: skillpass_core
+      RABBITMQ_URL: amqp://skillpass:skillpass_secret@rabbitmq:5672
+      JWT_SECRET: ${JWT_SECRET:-dev_jwt_secret_change_in_prod_32chars_min}
+    ports:
+      - "4001:4001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  issuance-service:
+    build:
+      context: .
+      dockerfile: services/issuance-service/Dockerfile
+    environment:
+      ISSUANCE_SERVICE_PORT: 4002
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-skillpass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skillpass_secret}
+      POSTGRES_DB: skillpass_issuance
+      RABBITMQ_URL: amqp://skillpass:skillpass_secret@rabbitmq:5672
+      MOCK_PROVIDERS_URL: http://mock-providers-service:4005
+      PUBLIC_VERIFY_BASE_URL: http://localhost:5173/verify
+      CERT_PDF_DIR: /data/certificates
+      JWT_SECRET: ${JWT_SECRET:-dev_jwt_secret_change_in_prod_32chars_min}
+    volumes:
+      - cert_pdfs:/data/certificates
+    ports:
+      - "4002:4002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  verification-service:
+    build:
+      context: .
+      dockerfile: services/verification-service/Dockerfile
+    environment:
+      VERIFICATION_SERVICE_PORT: 4003
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-skillpass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skillpass_secret}
+      POSTGRES_DB: skillpass_verify
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://skillpass:skillpass_secret@rabbitmq:5672
+      MOCK_PROVIDERS_URL: http://mock-providers-service:4005
+      JWT_SECRET: ${JWT_SECRET:-dev_jwt_secret_change_in_prod_32chars_min}
+    ports:
+      - "4003:4003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  realtime-service:
+    build:
+      context: .
+      dockerfile: services/realtime-service/Dockerfile
+    environment:
+      REALTIME_SERVICE_PORT: 4004
+      RABBITMQ_URL: amqp://skillpass:skillpass_secret@rabbitmq:5672
+    ports:
+      - "4004:4004"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    environment:
+      VITE_BATCH_API: http://localhost:4001
+      VITE_ISSUANCE_API: http://localhost:4002
+      VITE_VERIFY_API: http://localhost:4003
+      VITE_REALTIME_API: http://localhost:4004
+      VITE_PROVIDERS_API: http://localhost:4005
+    ports:
+      - "5173:5173"
+    depends_on:
+      - batch-approval-service
+      - issuance-service
+      - verification-service
+      - realtime-service
+
+volumes:
+  pgdata:
+  cert_pdfs:
