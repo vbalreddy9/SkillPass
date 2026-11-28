@@ -1,0 +1,587 @@
+openapi: 3.0.3
+info:
+  title: SkillPass Platform & Partner API
+  version: 1.0.0
+  description: |
+    Complete API specification for the SkillPass Certificate Issuance & Verification Platform.
+    Covers Public Verification, Partner Bulk Verification, Batch Approval & Rules,
+    Issuance & Delivery, Realtime Telemetry, and Signed Partner Webhooks.
+servers:
+  - url: http://localhost:4001
+    description: batch-approval-service (Courses, Rules, Batches, Approvals, Handovers, SLA, Corrections)
+  - url: http://localhost:4002
+    description: issuance-service (Certificates, PDFs, WA/SMS Delivery)
+  - url: http://localhost:4003
+    description: verification-service (Public Verify, Partner Bulk API, Webhooks, Rebuild)
+  - url: http://localhost:4004
+    description: realtime-service (SSE Stream & Correlation Traces)
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    PartnerApiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  schemas:
+    VerificationResult:
+      type: object
+      properties:
+        certificateNumber:
+          type: string
+          example: NSM-FSWD101-DEMO2026-R101
+        valid:
+          type: boolean
+          example: true
+        status:
+          type: string
+          enum: [VALID, CANCELLED, REPLACED, NOT_FOUND]
+        candidateName:
+          type: string
+          example: Aarav Patel
+        courseCode:
+          type: string
+          example: FSWD101
+        courseName:
+          type: string
+          example: Full-Stack Web Development
+        ruleVersion:
+          type: integer
+          example: 1
+        issuedAt:
+          type: string
+          format: date-time
+        replacesCertNumber:
+          type: string
+          nullable: true
+        replacedByCertNumber:
+          type: string
+          nullable: true
+        cancelReason:
+          type: string
+          nullable: true
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: Invalid or missing credentials
+
+paths:
+  /api/v1/verify/{certificateNumber}:
+    get:
+      summary: Public single certificate verification (No authentication required)
+      description: Returns verification status and non-PII credential metadata. Backed by Redis cache-aside and isolated verification DB.
+      parameters:
+        - name: certificateNumber
+          in: path
+          required: true
+          schema:
+            type: string
+            example: NSM-FSWD101-DEMO2026-R101
+      responses:
+        '200':
+          description: Certificate found (VALID, CANCELLED, or REPLACED)
+          headers:
+            X-Cache:
+              schema:
+                type: string
+                enum: [HIT, MISS]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerificationResult'
+              example:
+                certificateNumber: NSM-FSWD101-DEMO2026-R101
+                valid: true
+                status: VALID
+                candidateName: Aarav Patel
+                courseCode: FSWD101
+                courseName: Full-Stack Web Development
+                ruleVersion: 1
+                issuedAt: "2026-11-28T07:03:44.935Z"
+                replacesCertNumber: null
+                replacedByCertNumber: null
+                cancelReason: null
+        '404':
+          description: Certificate not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                valid: false
+                status: NOT_FOUND
+                error: Certificate not found
+
+  /api/v1/partner/verify/bulk:
+    post:
+      summary: Partner bulk certificate verification (up to 1,000 certificates)
+      description: Authenticated via X-API-Key. Enforces isolated per-partner Redis sliding-window rate limits (default 60–120 req/min).
+      security:
+        - PartnerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [certificateNumbers]
+              properties:
+                certificateNumbers:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items:
+                    type: string
+            example:
+              certificateNumbers: ["NSM-FSWD101-DEMO2026-R101", "NSM-UNKNOWN-1"]
+      responses:
+        '200':
+          description: Bulk verification results
+          headers:
+            X-RateLimit-Limit:
+              schema:
+                type: integer
+            X-RateLimit-Remaining:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  partner:
+                    type: string
+                  totalRequested:
+                    type: integer
+                  results:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/VerificationResult'
+        '400':
+          description: Invalid payload (empty or >1,000 items)
+        '401':
+          description: Missing or invalid X-API-Key
+        '429':
+          description: Partner rate limit exceeded (isolated to this key only)
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+
+  /api/v1/admin/rebuild:
+    post:
+      summary: Rebuild verification read-model from append-only event log
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Projection rebuilt
+          content:
+            application/json:
+              example:
+                message: Verification projection rebuilt from event log
+                replayedEvents: 12
+                certificateCount: 10
+
+  /api/v1/auth/login:
+    post:
+      summary: Authenticate user and obtain JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+            example:
+              email: state@skillpass.gov.in
+              password: password123
+      responses:
+        '200':
+          description: JWT token and user profile
+        '401':
+          description: Invalid credentials
+
+  /api/v1/courses:
+    get:
+      summary: List courses and their versioned qualifying rules
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: List of courses with rule history
+
+  /api/v1/courses/{courseId}/rules:
+    post:
+      summary: Publish a new versioned qualifying rule for a course (STATE_OFFICER)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: courseId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [minAttendance, minMarks]
+              properties:
+                minAttendance:
+                  type: integer
+                minMarks:
+                  type: integer
+                requiresPractical:
+                  type: boolean
+                minPracticalMarks:
+                  type: integer
+                  nullable: true
+                largeBatchThreshold:
+                  type: integer
+      responses:
+        '201':
+          description: New immutable rule version created
+        '403':
+          description: Forbidden (requires STATE_OFFICER)
+
+  /api/v1/batches:
+    get:
+      summary: List batches scoped by caller role (Centre / District / Quality / State)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Scoped list of batches
+    post:
+      summary: Create a new batch (CENTRE)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              batchCode: BATCH-2026-01
+              courseId: course-web
+      responses:
+        '201':
+          description: Batch created in DRAFT status
+
+  /api/v1/batches/{id}:
+    get:
+      summary: Get batch details, candidates, and approval votes
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Batch details
+
+  /api/v1/batches/{id}/candidates/upload:
+    post:
+      summary: Atomic all-or-nothing CSV upload and rule evaluation (CENTRE)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              csv: "roll_number,name,phone,attendance,marks\nR101,Aarav Patel,+919876543210,88,76"
+      responses:
+        '200':
+          description: All rows valid and evaluated
+        '422':
+          description: Row-level validation errors; nothing saved
+
+  /api/v1/batches/{id}/submit:
+    post:
+      summary: Submit batch for multi-stage approval and snapshot rule version (CENTRE)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Batch moved to DISTRICT_REVIEW
+
+  /api/v1/batches/{id}/candidates/{candidateId}/override:
+    post:
+      summary: Override candidate qualification with mandatory audit reason
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: candidateId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              qualified: true
+              reason: Medical exemption approved by District Committee
+      responses:
+        '200':
+          description: Override recorded in candidate row and audit log
+        '400':
+          description: Missing override reason
+
+  /api/v1/batches/{id}/decide:
+    post:
+      summary: Approve, return, or reject a batch at its current stage
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision:
+                  type: string
+                  enum: [APPROVE, RETURN, REJECT]
+                reason:
+                  type: string
+                onBehalfOfOfficerId:
+                  type: string
+      responses:
+        '200':
+          description: Decision recorded
+        '403':
+          description: Wrong role, wrong district, or expired handover
+        '409':
+          description: Duplicate vote or invalid stage
+
+  /api/v1/handovers:
+    post:
+      summary: Create time-bounded queue handover to a district colleague
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Handover active
+
+  /api/v1/handovers/{id}/end:
+    post:
+      summary: End a handover immediately
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Handover ended
+
+  /api/v1/officers/leave:
+    post:
+      summary: Toggle officer leave status
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Leave status updated
+
+  /api/v1/sla/check:
+    post:
+      summary: Trigger SLA deadline & leave reassignment check (STATE_OFFICER)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Reassignment and escalation summary
+
+  /api/v1/corrections:
+    get:
+      summary: List name correction requests
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Correction requests
+    post:
+      summary: Submit a candidate name correction request
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Correction request created
+
+  /api/v1/corrections/{id}/decide:
+    post:
+      summary: Approve or reject a correction request (STATE_OFFICER)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Decision applied
+
+  /api/v1/certificates/{certificateNumber}/cancel:
+    post:
+      summary: Cancel a certificate (STATE_OFFICER)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: certificateNumber
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              reason: Fraudulent marksheet detected
+      responses:
+        '202':
+          description: Cancellation queued via transactional outbox
+
+  /api/v1/certificates/mine:
+    get:
+      summary: List certificates belonging to the authenticated candidate
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Candidate certificates
+
+  /api/v1/certificates/{certificateNumber}/pdf:
+    get:
+      summary: Download certificate PDF (Owner CANDIDATE or STATE_OFFICER only)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: certificateNumber
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: PDF binary
+        '403':
+          description: Forbidden (cannot access another candidate's certificate)
+
+  /api/v1/events/stream:
+    get:
+      summary: Subscribe to live domain events via Server-Sent Events (SSE)
+      responses:
+        '200':
+          description: text/event-stream
+
+  /api/v1/traces/{correlationId}:
+    get:
+      summary: Retrieve end-to-end event trace for a correlationId
+      parameters:
+        - name: correlationId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Ordered list of events sharing the correlationId
+
+x-webhooks:
+  certificateStatusChanged:
+    description: |
+      Sent via HTTP POST to a partner portal's registered `webhookUrl` whenever a certificate
+      that the portal previously verified is CANCELLED or REPLACED. Retries with exponential
+      backoff if the portal is offline.
+
+      ### Signature Verification (`X-SkillPass-Signature`)
+      Header format: `t=<unix_timestamp_seconds>,v1=<hex_hmac_sha256>`
+      1. Extract `t` and `v1` from `X-SkillPass-Signature`.
+      2. Reject if `|now - t| > 300` seconds (replay protection).
+      3. Compute `HMAC_SHA256(webhookSecret, "${t}.${rawRequestBody}")`.
+      4. Compare using constant-time equality (`crypto.timingSafeEqual`).
+    examplePayload:
+      deliveryId: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+      certificateNumber: "NSM-FSWD101-DEMO2026-R101"
+      eventType: "certificate.cancelled"
+      data:
+        eventType: "certificate.cancelled"
+        certificateNumber: "NSM-FSWD101-DEMO2026-R101"
+        status: "CANCELLED"
+        reason: "Fraudulent marks"
+        cancelledAt: "2026-11-28T06:00:00.000Z"
+      sentAt: "2026-11-28T06:00:01.000Z"
+
+x-events:
+  exchange: skillpass.events (topic, durable, dlx=skillpass.dlx)
+  envelope:
+    eventId: uuid
+    eventType: string
+    version: 1
+    occurredAt: iso8601
+    correlationId: uuid
+    producer: string
+    payload: object
+  catalogue:
+    - course.rule_version_created
+    - batch.submitted
+    - batch.stage_advanced
+    - batch.returned
+    - batch.rejected
+    - batch.approved
+    - sla.escalated
+    - certificate.issued
+    - certificate.cancel_requested
+    - certificate.cancelled
+    - certificate.correction_approved
+    - certificate.replaced
+    - delivery.updated
