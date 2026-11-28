@@ -275,20 +275,28 @@ export function createBatchApp(db: BatchDb): express.Express {
         return;
       }
 
-      const [batch] = await db
-        .insert(batches)
-        .values({
-          id: crypto.randomUUID(),
-          batchCode: parsed.data.batchCode,
-          courseId: course.id,
-          centreId: centre.id,
-          district: centre.district,
-          status: 'DRAFT',
-          createdBy: req.user!.userId,
-        })
-        .returning();
+      try {
+        const [batch] = await db
+          .insert(batches)
+          .values({
+            id: crypto.randomUUID(),
+            batchCode: parsed.data.batchCode,
+            courseId: course.id,
+            centreId: centre.id,
+            district: centre.district,
+            status: 'DRAFT',
+            createdBy: req.user!.userId,
+          })
+          .returning();
 
-      res.status(201).json({ batch });
+        res.status(201).json({ batch });
+      } catch (err: any) {
+        if (err?.code === '23505') {
+          res.status(409).json({ error: `Batch code '${parsed.data.batchCode}' already exists` });
+          return;
+        }
+        res.status(500).json({ error: err?.message || 'Failed to create batch' });
+      }
     }
   );
 
